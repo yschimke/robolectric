@@ -30,9 +30,40 @@ public class ShadowEnvironmentTest {
 
   @Test
   public void getExternalStorageState_shouldReturnStorageState() {
-    assertThat(Environment.getExternalStorageState()).isEqualTo(Environment.MEDIA_REMOVED);
-    ShadowEnvironment.setExternalStorageState(Environment.MEDIA_MOUNTED);
     assertThat(Environment.getExternalStorageState()).isEqualTo(Environment.MEDIA_MOUNTED);
+    ShadowEnvironment.setExternalStorageState(Environment.MEDIA_REMOVED);
+    assertThat(Environment.getExternalStorageState()).isEqualTo(Environment.MEDIA_REMOVED);
+  }
+
+  @Test
+  @Config(minSdk = Q)
+  public void appExternalDirs_byDefault_areMounted() {
+    Context context = ApplicationProvider.getApplicationContext();
+
+    assertThat(context.getExternalMediaDirs()).isNotEmpty();
+    for (File dir : context.getExternalMediaDirs()) {
+      assertThat(Environment.getExternalStorageState(dir)).isEqualTo(Environment.MEDIA_MOUNTED);
+    }
+    for (File dir : context.getExternalFilesDirs(null)) {
+      assertThat(Environment.getExternalStorageState(dir)).isEqualTo(Environment.MEDIA_MOUNTED);
+    }
+    assertThat(Environment.getExternalStorageState(context.getExternalCacheDir()))
+        .isEqualTo(Environment.MEDIA_MOUNTED);
+  }
+
+  @Test
+  @Config(minSdk = Q)
+  public void appExternalDirs_followTheSharedStorageState() {
+    Context context = ApplicationProvider.getApplicationContext();
+    ShadowEnvironment.setExternalStorageState(Environment.MEDIA_UNMOUNTED);
+
+    assertThat(Environment.getExternalStorageState(context.getExternalFilesDir(null)))
+        .isEqualTo(Environment.MEDIA_UNMOUNTED);
+  }
+
+  @Test
+  public void getExternalStorageState_ofAnUnrelatedDirectory_isNull() {
+    assertThat(Environment.getExternalStorageState(new File("/not/shared/storage"))).isNull();
   }
 
   @Test
@@ -212,7 +243,7 @@ public class ShadowEnvironmentTest {
   public void reset_shouldResetExternalStorageState() {
     ShadowEnvironment.setExternalStorageState(Environment.MEDIA_UNKNOWN);
     ShadowEnvironment.reset();
-    assertThat(Environment.getExternalStorageState()).isEqualTo(Environment.MEDIA_REMOVED);
+    assertThat(Environment.getExternalStorageState()).isEqualTo(Environment.MEDIA_MOUNTED);
   }
 
   @Test
