@@ -25,7 +25,7 @@ import org.robolectric.util.reflector.Static;
 @Implements(Environment.class)
 @SuppressWarnings("NewApi")
 public class ShadowEnvironment {
-  private static String externalStorageState = Environment.MEDIA_REMOVED;
+  private static String externalStorageState = Environment.MEDIA_MOUNTED;
   private static final Map<File, Boolean> STORAGE_EMULATED = new HashMap<>();
   private static final Map<File, Boolean> STORAGE_REMOVABLE = new HashMap<>();
   private static boolean sIsExternalStorageEmulated;
@@ -175,7 +175,7 @@ public class ShadowEnvironment {
 
     storageState = new HashMap<>();
     externalDirs.clear();
-    externalStorageState = Environment.MEDIA_REMOVED;
+    externalStorageState = Environment.MEDIA_MOUNTED;
 
     sIsExternalStorageEmulated = false;
     isExternalStorageLegacy = false;
@@ -189,24 +189,45 @@ public class ShadowEnvironment {
 
   @Implementation
   protected static String getStorageState(File directory) {
+    return storageStateOf(directory);
+  }
+
+  @Implementation
+  protected static String getExternalStorageState(File directory) {
+    return storageStateOf(directory);
+  }
+
+  /**
+   * The state a test set for {@code directory} with {@link #setExternalStorageState(File, String)};
+   * otherwise, for a directory on the shared storage, such as the app's external files, cache and
+   * media directories, the state of the shared storage ({@link #getExternalStorageState()}), as on
+   * a device; otherwise null.
+   */
+  private static String storageStateOf(File directory) {
     Path directoryPath = directory.toPath();
     for (Map.Entry<Path, String> entry : storageState.entrySet()) {
       if (directoryPath.startsWith(entry.getKey())) {
         return entry.getValue();
+      }
+    }
+    for (Path root : sharedStorageRoots()) {
+      if (directoryPath.startsWith(root)) {
+        return externalStorageState;
       }
     }
     return null;
   }
 
-  @Implementation
-  protected static String getExternalStorageState(File directory) {
-    Path directoryPath = directory.toPath();
-    for (Map.Entry<Path, String> entry : storageState.entrySet()) {
-      if (directoryPath.startsWith(entry.getKey())) {
-        return entry.getValue();
-      }
+  private static List<Path> sharedStorageRoots() {
+    List<Path> roots = new ArrayList<>();
+    roots.add(getExternalStorageDirectory().toPath());
+    if (EXTERNAL_FILES_DIR != null) {
+      roots.add(EXTERNAL_FILES_DIR);
     }
-    return null;
+    for (File dir : externalDirs) {
+      roots.add(dir.toPath());
+    }
+    return roots;
   }
 
   @Implementation
@@ -307,8 +328,16 @@ public class ShadowEnvironment {
   @Implements(className = "android.os.Environment$UserEnvironment", isInAndroidSdk = false)
   public static class ShadowUserEnvironment {
 
+    /**
+     * The directories a test added with {@link #addExternalDir(String)}, or else the shared storage
+     * ({@link #getExternalStorageDirectory()}), as a device always has, so that the app's external
+     * media and OBB directories exist.
+     */
     @Implementation
     protected File[] getExternalDirs() {
+      if (externalDirs.isEmpty()) {
+        return new File[] {getExternalStorageDirectory()};
+      }
       return externalDirs.toArray(new File[0]);
     }
   }
