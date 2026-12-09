@@ -885,6 +885,94 @@ public class ShadowApplicationTest {
   }
 
   @Test
+  public void bindService_unresolvableIntent_requiresResolvableService_returnsFalse() {
+    setSystemPropertyRule.set("robolectric.bindServiceRequiresResolvableService", "true");
+    RecordingServiceConnection connection = new RecordingServiceConnection();
+
+    boolean bound =
+        context.bindService(
+            new Intent("unknown.action").setPackage("unknown.package"),
+            connection,
+            Context.BIND_AUTO_CREATE);
+    shadowMainLooper().idle();
+
+    assertThat(bound).isFalse();
+    assertThat(connection.connectedCount).isEqualTo(0);
+  }
+
+  @Test
+  public void bindService_manifestDeclaredService_requiresResolvableService_binds() {
+    setSystemPropertyRule.set("robolectric.bindServiceRequiresResolvableService", "true");
+    RecordingServiceConnection connection = new RecordingServiceConnection();
+
+    boolean bound =
+        context.bindService(
+            new Intent().setClassName(context, "com.bar.ServiceWithoutIntentFilter"),
+            connection,
+            Context.BIND_AUTO_CREATE);
+    shadowMainLooper().idle();
+
+    assertThat(bound).isTrue();
+    assertThat(connection.connectedCount).isEqualTo(1);
+  }
+
+  @Test
+  public void bindService_registeredForIntent_requiresResolvableService_binds() {
+    setSystemPropertyRule.set("robolectric.bindServiceRequiresResolvableService", "true");
+    Intent intent = new Intent("unknown.action").setPackage("unknown.package");
+    ComponentName componentName = new ComponentName("unknown.package", "unknown.Service");
+    Binder binder = new Binder();
+    Shadows.shadowOf(context)
+        .setComponentNameAndServiceForBindServiceForIntent(intent, componentName, binder);
+    RecordingServiceConnection connection = new RecordingServiceConnection();
+
+    boolean bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE);
+    shadowMainLooper().idle();
+
+    assertThat(bound).isTrue();
+    assertThat(connection.connectedCount).isEqualTo(1);
+    assertThat(connection.name).isEqualTo(componentName);
+    assertThat(connection.service).isSameInstanceAs(binder);
+  }
+
+  @Test
+  public void bindService_registeredDefault_requiresResolvableService_binds() {
+    setSystemPropertyRule.set("robolectric.bindServiceRequiresResolvableService", "true");
+    ComponentName componentName = new ComponentName("unknown.package", "unknown.Service");
+    Binder binder = new Binder();
+    Shadows.shadowOf(context).setComponentNameAndServiceForBindService(componentName, binder);
+    RecordingServiceConnection connection = new RecordingServiceConnection();
+
+    boolean bound =
+        context.bindService(
+            new Intent("unknown.action").setPackage("unknown.package"),
+            connection,
+            Context.BIND_AUTO_CREATE);
+    shadowMainLooper().idle();
+
+    assertThat(bound).isTrue();
+    assertThat(connection.name).isEqualTo(componentName);
+    assertThat(connection.service).isSameInstanceAs(binder);
+  }
+
+  @Test
+  public void bindService_unresolvableIntent_byDefault_bindsWithNullValues() {
+    RecordingServiceConnection connection = new RecordingServiceConnection();
+
+    boolean bound =
+        context.bindService(
+            new Intent("unknown.action").setPackage("unknown.package"),
+            connection,
+            Context.BIND_AUTO_CREATE);
+    shadowMainLooper().idle();
+
+    assertThat(bound).isTrue();
+    assertThat(connection.connectedCount).isEqualTo(1);
+    assertThat(connection.name).isNull();
+    assertThat(connection.service).isNull();
+  }
+
+  @Test
   public void bindServiceShouldAddServiceConnectionToListOfBoundServiceConnections() {
     final ServiceConnection expectedServiceConnection = new EmptyServiceConnection();
 
@@ -976,6 +1064,22 @@ public class ShadowApplicationTest {
   }
 
   /////////////////////////////
+
+  private static class RecordingServiceConnection implements ServiceConnection {
+    int connectedCount;
+    ComponentName name;
+    IBinder service;
+
+    @Override
+    public void onServiceConnected(ComponentName name, IBinder service) {
+      connectedCount++;
+      this.name = name;
+      this.service = service;
+    }
+
+    @Override
+    public void onServiceDisconnected(ComponentName name) {}
+  }
 
   private static class EmptyServiceConnection implements ServiceConnection {
     @Override

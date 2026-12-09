@@ -676,6 +676,17 @@ public class ShadowInstrumentation {
             serviceConnectionDataWrapper.componentNameForBindService)) {
       return false;
     }
+    if (bindServiceRequiresResolvableService()
+        && !serviceConnectionDataForIntent.containsKey(filterComparison)
+        && defaultServiceConnectionData.componentNameForBindService == null
+        && defaultServiceConnectionData.binderForBindService == null
+        && RuntimeEnvironment.getApplication().getPackageManager().resolveService(intent, 0)
+            == null) {
+      // No installed package declares a matching service, so ActiveServices#bindServiceLocked
+      // finds nothing to bind and ContextImpl#bindServiceCommon returns false without calling the
+      // connection.
+      return false;
+    }
     startedServices.add(filterComparison);
     if (RealBoundServices.isEnabled()
         && !serviceConnectionDataForIntent.containsKey(filterComparison)
@@ -700,6 +711,15 @@ public class ShadowInstrumentation {
       serviceCallbackScheduler.schedule(onServiceConnectedRunnable);
     }
     return true;
+  }
+
+  /**
+   * Whether {@code bindService} returns false, as on a device, for an intent that no installed
+   * package declares a service for and that the test registered no binder for. Off by default, in
+   * which case such a bind returns true and the connection receives a null component and binder.
+   */
+  private static boolean bindServiceRequiresResolvableService() {
+    return Boolean.getBoolean("robolectric.bindServiceRequiresResolvableService");
   }
 
   protected ServiceConnectionDataWrapper getServiceConnectionDataWrapper(Intent intent) {
