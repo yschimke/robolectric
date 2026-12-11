@@ -14,10 +14,13 @@ import android.view.Choreographer;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
 import java.time.Duration;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 import org.robolectric.junit.rules.SetSystemPropertyRule;
 import org.robolectric.shadow.api.Shadow;
@@ -245,6 +248,149 @@ public class ShadowChoreographerTest {
     Choreographer.getInstance().postFrameCallback(frameTimeNanos -> {});
 
     assertThat(ShadowChoreographer.getNextVsyncTime()).isEqualTo(uptimeMillis + 15);
+  }
+
+  @Test
+  public void backgroundChoreographer_isPaused_runsWhenClockAdvanced() throws Exception {
+    ShadowChoreographer.setPaused(true);
+    ShadowChoreographer.setFrameDelay(Duration.ofMillis(15));
+    // An app's main thread has a Choreographer of its own, created before any other thread's.
+    Choreographer.getInstance().postFrameCallback(frameTimeNanos -> {});
+    ShadowLooper.idleMainLooper();
+    HandlerThread thread = new HandlerThread("vsync");
+    thread.start();
+    try {
+      Looper looper = thread.getLooper();
+      long startTime = ShadowSystem.nanoTime();
+      AtomicLong frameTimeNanos = new AtomicLong(-1);
+      AtomicReference<Thread> frameThread = new AtomicReference<>();
+      runOn(
+          looper,
+          () ->
+              Choreographer.getInstance()
+                  .postFrameCallback(time -> {
+                    frameTimeNanos.set(time);
+                    frameThread.set(Thread.currentThread());
+                  }));
+
+      shadowOf(looper).idleFor(Duration.ofMillis(15));
+
+      // Above BAKLAVA a new Choreographer's first frame is scheduled immediately, see
+      // ShadowPausedNoVsyncChoreographer; below, it is the next vsync, one frame delay later.
+      long expectedFrameTime =
+          RuntimeEnvironment.getApiLevel() > BAKLAVA
+              ? startTime
+              : startTime + Duration.ofMillis(15).toNanos();
+      assertThat(frameTimeNanos.get()).isEqualTo(expectedFrameTime);
+      assertThat(frameThread.get()).isSameInstanceAs(thread);
+    } finally {
+      thread.quit();
+      thread.join();
+    }
+  }
+
+  @Test
+  public void backgroundChoreographer_isNotPaused_runs() throws Exception {
+    ShadowChoreographer.setPaused(false);
+    ShadowChoreographer.setFrameDelay(Duration.ofMillis(15));
+    Choreographer.getInstance().postFrameCallback(frameTimeNanos -> {});
+    ShadowLooper.idleMainLooper();
+    HandlerThread thread = new HandlerThread("vsync");
+    thread.start();
+    try {
+      Looper looper = thread.getLooper();
+      AtomicLong frameTimeNanos = new AtomicLong(-1);
+      runOn(looper, () -> Choreographer.getInstance().postFrameCallback(frameTimeNanos::set));
+
+      shadowOf(looper).idleFor(Duration.ofMillis(15));
+
+      assertThat(frameTimeNanos.get()).isNotEqualTo(-1);
+    } finally {
+      thread.quit();
+      thread.join();
+    }
+  }
+
+  @Test
+  public void backgroundChoreographer_isPaused_keepsRunningWhileMainThreadRenders()
+      throws Exception {
+    ShadowChoreographer.setPaused(true);
+    ShadowChoreographer.setFrameDelay(Duration.ofMillis(15));
+    AtomicInteger mainFrames = new AtomicInteger();
+    Choreographer mainChoreographer = Choreographer.getInstance();
+    mainChoreographer.postFrameCallback(
+        new Choreographer.FrameCallback() {
+          @Override
+          public void doFrame(long frameTimeNanos) {
+            mainFrames.incrementAndGet();
+            mainChoreographer.postFrameCallback(this);
+          }
+        });
+    ShadowLooper.idleMainLooper();
+    HandlerThread thread = new HandlerThread("vsync");
+    thread.start();
+    try {
+      Looper looper = thread.getLooper();
+      AtomicInteger backgroundFrames = new AtomicInteger();
+      runOn(
+          looper,
+          () -> {
+            Choreographer choreographer = Choreographer.getInstance();
+            choreographer.postFrameCallback(
+                new Choreographer.FrameCallback() {
+                  @Override
+                  public void doFrame(long frameTimeNanos) {
+                    backgroundFrames.incrementAndGet();
+                    choreographer.postFrameCallback(this);
+                  }
+                });
+          });
+
+      for (int i = 0; i < 10; i++) {
+        ShadowSystemClock.advanceBy(Duration.ofMillis(15));
+        ShadowLooper.idleMainLooper();
+        shadowOf(looper).idle();
+      }
+
+      assertThat(backgroundFrames.get()).isAtLeast(9);
+      assertThat(mainFrames.get()).isAtLeast(9);
+    } finally {
+      thread.quit();
+      thread.join();
+    }
+  }
+
+  @Test
+  public void backgroundChoreographer_isPaused_doesNotTakeMainThreadVsync() throws Exception {
+    ShadowChoreographer.setPaused(true);
+    ShadowChoreographer.setFrameDelay(Duration.ofMillis(15));
+    HandlerThread thread = new HandlerThread("vsync");
+    thread.start();
+    try {
+      Looper looper = thread.getLooper();
+      AtomicBoolean backgroundDidRun = new AtomicBoolean();
+      runOn(
+          looper,
+          () -> Choreographer.getInstance().postFrameCallback(time -> backgroundDidRun.set(true)));
+      long startTime = ShadowSystem.nanoTime();
+      AtomicLong mainFrameTimeNanos = new AtomicLong(-1);
+
+      Choreographer.getInstance().postFrameCallback(mainFrameTimeNanos::set);
+      ShadowSystemClock.advanceBy(Duration.ofMillis(15));
+      ShadowLooper.idleMainLooper();
+      shadowOf(looper).idle();
+
+      assertThat(mainFrameTimeNanos.get()).isEqualTo(startTime + Duration.ofMillis(15).toNanos());
+      assertThat(backgroundDidRun.get()).isTrue();
+    } finally {
+      thread.quit();
+      thread.join();
+    }
+  }
+
+  private static void runOn(Looper looper, Runnable runnable) {
+    assertThat(new Handler(looper).post(runnable)).isTrue();
+    shadowOf(looper).idle();
   }
 
   public static class ThingToAnimate {

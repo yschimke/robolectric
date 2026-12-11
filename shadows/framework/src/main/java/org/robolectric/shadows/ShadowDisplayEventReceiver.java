@@ -10,6 +10,9 @@ import static android.os.Build.VERSION_CODES.TIRAMISU;
 import static android.os.Build.VERSION_CODES.UPSIDE_DOWN_CAKE;
 import static org.robolectric.util.reflector.Reflector.reflector;
 
+import android.os.Handler;
+import android.os.Looper;
+import android.os.Message;
 import android.os.MessageQueue;
 import android.view.Choreographer;
 import android.view.DisplayEventReceiver;
@@ -17,6 +20,8 @@ import dalvik.system.CloseGuard;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.time.Duration;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.ClassName;
 import org.robolectric.annotation.Filter;
@@ -24,6 +29,7 @@ import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
 import org.robolectric.annotation.RealObject;
 import org.robolectric.annotation.ReflectorObject;
+import org.robolectric.annotation.Resetter;
 import org.robolectric.res.android.NativeObjRegistry;
 import org.robolectric.shadow.api.Shadow;
 import org.robolectric.util.ReflectionHelpers;
@@ -44,6 +50,11 @@ import org.robolectric.util.reflector.WithType;
  * ShadowChoreographer#setFrameDelay(Duration)}. In paused mode the clock is not auto advanced and
  * the next frame will only trigger when the clock is advance manually or via the {@link
  * ShadowLooper}.
+ *
+ * <p>As on a device, each receiver has a vsync of its own: a receiver gets a vsync only when it
+ * asked for one, and the vsync is dispatched on the {@link Looper} the receiver was created with. A
+ * {@link Choreographer} on a background {@link android.os.HandlerThread} therefore gets its frames
+ * while the main thread's {@link Choreographer} keeps rendering.
  */
 @Implements(
     className = "android.view.DisplayEventReceiver",
@@ -54,19 +65,29 @@ public class ShadowDisplayEventReceiver {
   private static final NativeObjRegistry<NativeDisplayEventReceiver> nativeObjRegistry =
       new NativeObjRegistry<>(NativeDisplayEventReceiver.class);
 
+  /**
+   * Guards the scheduled vsync time of every receiver, and {@link
+   * ShadowChoreographer#getNextVsyncTimeNanos()}, which receivers on different threads update.
+   */
+  private static final Object vsyncLock = new Object();
+
+  /** Every receiver that has not been disposed, so that the resetter can drop pending vsyncs. */
+  private static final Set<NativeDisplayEventReceiver> activeReceivers =
+      ConcurrentHashMap.newKeySet();
+
   @RealObject protected DisplayEventReceiver realReceiver;
   @ReflectorObject private DisplayEventReceiverReflector displayEventReceiverReflector;
 
   @Implementation(minSdk = O, maxSdk = Q)
   protected static long nativeInit(
       WeakReference<DisplayEventReceiver> receiver, MessageQueue msgQueue, int vsyncSource) {
-    return nativeObjRegistry.register(new NativeDisplayEventReceiver(receiver));
+    return nativeInit(receiver, msgQueue);
   }
 
   @Implementation(maxSdk = N_MR1)
   protected static long nativeInit(
       WeakReference<DisplayEventReceiver> receiver, MessageQueue msgQueue) {
-    return nativeObjRegistry.register(new NativeDisplayEventReceiver(receiver));
+    return nativeObjRegistry.register(new NativeDisplayEventReceiver(receiver, msgQueue));
   }
 
   @Implementation(minSdk = R, maxSdk = TIRAMISU)
@@ -126,6 +147,16 @@ public class ShadowDisplayEventReceiver {
     }
   }
 
+  /** Drops the vsyncs that receivers asked for but have not yet received. */
+  @Resetter
+  public static void reset() {
+    synchronized (vsyncLock) {
+      for (NativeDisplayEventReceiver receiver : activeReceivers) {
+        receiver.vsyncTimeNanos = 0;
+      }
+    }
+  }
+
   protected void onVsync(long frameTimeNanos, int frame, Object vsyncEventData) {
     if (RuntimeEnvironment.getApiLevel() < Q) {
       displayEventReceiverReflector.onVsync(
@@ -177,48 +208,115 @@ public class ShadowDisplayEventReceiver {
    * use cases, an 'async' callback mode is provided (via the {@link
    * ShadowChoreographer#setPostFrameCallbackDelay(int)} API. In this mode, vsync requests will be
    * scheduled asynchronously by listening to clock updates.
+   *
+   * <p>Every receiver keeps its own pending vsync, as the native {@code DisplayEventDispatcher} of
+   * each receiver does on a device: a vsync requested by one receiver is never taken by another.
+   * All receivers share one vsync timeline, {@link ShadowChoreographer#getNextVsyncTimeNanos()}, as
+   * all receivers of a display share its hardware vsync.
    */
   private static class NativeDisplayEventReceiver {
 
     private final WeakReference<DisplayEventReceiver> receiverRef;
+    private final MessageQueue messageQueue;
     private final ShadowPausedSystemClock.Listener clockListener = this::onClockAdvanced;
     private int frame = 0;
     private Object /* VsyncEventData */ latestVsyncEventData = null;
 
-    public NativeDisplayEventReceiver(WeakReference<DisplayEventReceiver> receiverRef) {
+    /**
+     * The time of the vsync this receiver asked for, or 0 if it has not asked for one. Only used in
+     * paused mode. Guarded by {@code vsyncLock}.
+     */
+    private long vsyncTimeNanos = 0;
+
+    /** A handler on this receiver's looper, created when a vsync is first dispatched to it. */
+    private volatile Handler handler;
+
+    public NativeDisplayEventReceiver(
+        WeakReference<DisplayEventReceiver> receiverRef, MessageQueue messageQueue) {
       this.receiverRef = receiverRef;
+      this.messageQueue = messageQueue;
       // register a clock listener for the async mode
       ShadowPausedSystemClock.addStaticListener(clockListener);
+      activeReceivers.add(this);
     }
 
     private void onClockAdvanced(Duration advancedBy) {
-      synchronized (this) {
+      synchronized (vsyncLock) {
+        long now = ShadowPausedSystemClock.uptimeNanos();
         long nextVsyncTime = ShadowChoreographer.getNextVsyncTimeNanos();
-        if (nextVsyncTime == 0 || ShadowPausedSystemClock.uptimeNanos() < nextVsyncTime) {
+        if (nextVsyncTime != 0 && now >= nextVsyncTime) {
+          // The shared vsync has happened; each receiver that asked for it still has its own copy.
+          ShadowChoreographer.setNextVsyncTimeNanos(0);
+        }
+        if (vsyncTimeNanos == 0 || now < vsyncTimeNanos) {
           return;
         }
-        ShadowChoreographer.setNextVsyncTimeNanos(0);
+        vsyncTimeNanos = 0;
       }
 
-      doVsync();
+      dispatchVsync();
     }
 
     void dispose() {
       ShadowPausedSystemClock.removeListener(clockListener);
+      activeReceivers.remove(this);
     }
 
     public void scheduleVsync() {
       Duration frameDelay = ShadowChoreographer.getFrameDelay();
       if (ShadowChoreographer.isPaused()) {
-        if (ShadowChoreographer.getNextVsyncTimeNanos() < ShadowPausedSystemClock.uptimeNanos()) {
-          ShadowChoreographer.setNextVsyncTimeNanos(
-              ShadowPausedSystemClock.uptimeNanos() + frameDelay.toNanos());
+        synchronized (vsyncLock) {
+          long now = ShadowPausedSystemClock.uptimeNanos();
+          long nextVsyncTime = ShadowChoreographer.getNextVsyncTimeNanos();
+          if (nextVsyncTime < now) {
+            nextVsyncTime = now + frameDelay.toNanos();
+            ShadowChoreographer.setNextVsyncTimeNanos(nextVsyncTime);
+          }
+          // Like DisplayEventDispatcher::scheduleVsync, a request while one is pending is a no-op.
+          if (vsyncTimeNanos == 0) {
+            vsyncTimeNanos = nextVsyncTime;
+          }
         }
       } else {
         // simulate an immediate callback
         ShadowSystemClock.advanceBy(frameDelay);
         doVsync();
       }
+    }
+
+    /**
+     * Delivers a due vsync on this receiver's looper, as DisplayEventDispatcher::handleEvent does
+     * on a device. A receiver of the main looper, or of the current thread's looper, gets it right
+     * away, as it always has. A receiver of another looper gets it as an asynchronous message on
+     * that looper, so its Choreographer runs the frame on its own thread.
+     */
+    private void dispatchVsync() {
+      Looper current = Looper.myLooper();
+      if ((current != null && current.getQueue() == messageQueue)
+          || Looper.getMainLooper().getQueue() == messageQueue) {
+        doVsync();
+        return;
+      }
+      Handler handler = getHandler();
+      if (handler == null) {
+        doVsync();
+        return;
+      }
+      Message message = Message.obtain(handler, this::doVsync);
+      message.setAsynchronous(true);
+      handler.sendMessage(message);
+    }
+
+    private Handler getHandler() {
+      if (handler == null) {
+        for (Looper looper : ShadowLooper.getAllLoopers()) {
+          if (looper.getQueue() == messageQueue) {
+            handler = new Handler(looper);
+            break;
+          }
+        }
+      }
+      return handler;
     }
 
     private void doVsync() {
@@ -291,6 +389,9 @@ public class ShadowDisplayEventReceiver {
     public void resetState() {
       frame = 0;
       latestVsyncEventData = null;
+      synchronized (vsyncLock) {
+        vsyncTimeNanos = 0;
+      }
     }
   }
 
